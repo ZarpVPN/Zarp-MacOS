@@ -3,18 +3,63 @@ import XCTest
 
 final class AutomaticDaemonCoordinatorTests: XCTestCase {
     @MainActor
+    func testMissingRecordAfterPermissionErrorDoesNotSendUserToEmptySettings() async {
+        let service = AutomaticServiceFixture(registration: .unavailable)
+        service.registrationError = NSError(domain: "SMAppServiceErrorDomain", code: 1)
+        let coordinator = AutomaticDaemonCoordinator(service: service, canReplace: { true }, pause: {})
+        let result = await coordinator.ensureReady()
+        XCTAssertEqual(result, .failed)
+        XCTAssertEqual(service.events, ["validate", "register", "register"])
+        service.registrationError = nil
+        let retry = await coordinator.ensureReady(userInitiated: true)
+        XCTAssertEqual(retry, .ready)
+        XCTAssertFalse(service.events.contains("unregister"))
+    }
+
+    @MainActor
+    func testDelayedApprovalAndTransientMissingRecord() async {
+        for pending in [true, false] {
+            let service = AutomaticServiceFixture(registration: .unavailable)
+            service.registrationError = NSError(domain: "SMAppServiceErrorDomain", code: 1)
+            let coordinator = AutomaticDaemonCoordinator(service: service, canReplace: { true }, pause: {
+                guard service.events.contains("register") else { return }
+                if pending { service.registrationStatus = .approvalRequired }
+                else { service.registrationError = nil }
+            })
+            let result = await coordinator.ensureReady()
+            XCTAssertEqual(result, pending ? .approvalRequired : .ready)
+            XCTAssertEqual(service.events, ["validate", "register", pending ? "approval" : "register"])
+        }
+    }
+
+    @MainActor
+    func testApprovalWhileWaitingAfterPermissionErrorDoesNotReopenSettings() async {
+        let service = AutomaticServiceFixture()
+        service.registrationError = NSError(domain: "SMAppServiceErrorDomain", code: 1)
+        let coordinator = AutomaticDaemonCoordinator(service: service, canReplace: { true }, pause: {
+            if service.events.contains("register") {
+                service.registrationStatus = .enabled
+                service.reportedHealth = .ready
+            }
+        })
+        let result = await coordinator.ensureReady()
+        XCTAssertEqual(result, .ready)
+        XCTAssertEqual(service.events, ["validate", "register"])
+    }
+
+    @MainActor
     func testNativeFailureProducesOrderedJournalEventsWithoutPrivateErrorDetails() async {
         let service = AutomaticServiceFixture(registration: .enabled)
-        service.registrationError = NSError(domain: "SMAppServiceErrorDomain", code: 1,
+        service.registrationError = NSError(domain: "SMAppServiceErrorDomain", code: 99,
             userInfo: [NSLocalizedDescriptionKey: "private-license-and-profile", NSFilePathErrorKey: "/private/account/key"])
         var events: [DaemonPreparationEvent] = []
         let coordinator = AutomaticDaemonCoordinator(service: service, canReplace: { true }, pause: {}, onEvent: { events.append($0) })
         let result = await coordinator.ensureReady()
         XCTAssertEqual(result, .failed)
-        XCTAssertEqual(events, [.checking, .replacing, .registering, .failed("SMAppServiceErrorDomain (1)")])
+        XCTAssertEqual(events, [.checking, .replacing, .registering, .failed("SMAppServiceErrorDomain (99)")])
         let messages = events.map(\.message)
         XCTAssertEqual(messages.last?.key, "log.connectionPreparationFailed")
-        XCTAssertEqual(messages.last?.args, ["SMAppServiceErrorDomain (1)"])
+        XCTAssertEqual(messages.last?.args, ["SMAppServiceErrorDomain (99)"])
         XCTAssertFalse(messages.description.contains("private-license"))
         XCTAssertFalse(messages.description.contains("/private/account"))
     }
@@ -129,6 +174,16 @@ final class AutomaticDaemonCoordinatorTests: XCTestCase {
         let result = await coordinator.ensureReady()
         XCTAssertEqual(result, .approvalRequired)
         XCTAssertEqual(service.events, ["approval"])
+    }
+
+    @MainActor
+    func testInvalidSignaturePreservesRegisteredService() async {
+        let service = AutomaticServiceFixture(health: .outdated, registration: .enabled)
+        service.locationError = DaemonLaunchConfiguration.ValidationError.invalidSignature
+        let coordinator = AutomaticDaemonCoordinator(service: service, canReplace: { true }, pause: {})
+        let result = await coordinator.ensureReady()
+        XCTAssertEqual(result, .failed)
+        XCTAssertEqual(service.events, ["validate"])
     }
 
     @MainActor

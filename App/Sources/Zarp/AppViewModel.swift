@@ -39,13 +39,12 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var selectedStrategyId: String?
     @Published private(set) var engineBusy = false
     var isBusy: Bool { engineBusy || preparingConnection }
-    @Published private(set) var sources: [ConnectionSource] = []
-    @Published private(set) var sourceID = ""
     @Published private(set) var connectionMode: ConnectionMode = .warp
     @Published private(set) var settings: AppSettings = AppSettings()
     @Published private(set) var logLines: [LogEntry] = []
     @Published private(set) var languageCode: String = Localization.fallbackCode
     @Published private(set) var isReady = false
+    @Published private(set) var appRelease: AppRelease?
     /// Drives `CloseConfirmationView`'s presentation. Kept here (not in `ZarpApp`/AppKit code) so
     /// both the main window and the menu bar item can trigger and observe it without threading an
     /// extra binding through the Scene hierarchy.
@@ -132,6 +131,12 @@ final class AppViewModel: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        #if !DEBUG && !ZARP_APPEARANCE_PREVIEW
+        Task { [weak self] in
+            let release = await AppRelease.check(installed: Self.appVersion)
+            self?.appRelease = release
+        }
+        #endif
         await engine.setOnChanged { [weak self] in
             Task { @MainActor in await self?.refresh() }
         }
@@ -156,7 +161,7 @@ final class AppViewModel: ObservableObject {
     /// going on — an adopted tunnel counts as already connected.
     private func autoConnectOnLaunch() async {
         guard daemonPing != nil else {
-            log.write(localization.string("connection.prepareFailed"))
+            log.write(connectionPreparationNotice ?? Msg("connection.prepareFailed"), using: localization)
             return
         }
         guard state == .idle, !isBusy else { return }
@@ -306,21 +311,33 @@ final class AppViewModel: ObservableObject {
         results = snapshot.results
         selectedStrategyId = snapshot.selectedStrategyId
         engineBusy = snapshot.isBusy
-        sources = snapshot.sources
-        sourceID = snapshot.sourceID
         connectionMode = snapshot.mode
     }
 
-    func reloadSources() {
-        #if !ZARP_APPEARANCE_PREVIEW
-        Task { await engine.refreshSources(); await refresh() }
-        #endif
+    func selectSource(_ id: String) async -> Msg? {
+        let changed = await engine.selectSource(id)
+        await refresh()
+        await serverLibrary.load()
+        return changed ? nil : Msg("connection.noServer")
     }
-    func selectSource(_ id: String) { Task { _ = await engine.selectSource(id); await refresh() } }
+
+    func selectConfiguredServer(_ id: String?, source: String) async -> Msg? {
+        do {
+            try await engine.selectServer(id, source: source)
+            await refresh()
+            await serverLibrary.load()
+            return nil
+        } catch {
+            return ServerLibraryViewModel.configurationNotice(error)
+        }
+    }
 
     func configureConnection(useServer: Bool, input: String, source: String?, endpoints: [String], policy: ServerRoutingPolicy) async -> Msg? {
         do {
             try await engine.configureConnection(useServer: useServer, input: input, source: source, endpoints: endpoints, policy: policy)
+            let saved = await engine.currentSettings
+            settings.warpEndpoints = saved.warpEndpoints
+            settings.serverRouting = saved.serverRouting
             await refresh()
             await serverLibrary.load()
             return nil
@@ -564,8 +581,6 @@ extension AppViewModel {
     func appearanceServerFixture() {
         let source = try! ConnectionSource(kind: .manual)
         let profile = try! ServerLinkImporter.parse("trojan://appearance-fixture@server.example:443?security=tls#Example")
-        sources = [try! ConnectionSource(kind: .warp), source]
-        sourceID = source.id
         connectionMode = .server
         strategies = ServerPairs.build(strategies: StrategyCatalog.builtIn, profiles: [profile], sourceID: source.id)
         results = [:]
@@ -584,9 +599,6 @@ extension AppViewModel {
         model.started = true
         model.isReady = true
         model.strategies = StrategyCatalog.builtIn
-        let source = try! ConnectionSource(kind: .warp)
-        model.sources = [source]
-        model.sourceID = source.id
         if let first = model.strategies.first {
             model.results[first.id] = TestResult(strategyId: first.id, ok: true, connectMs: 338, pingMs: 39, confirmed: true)
         }
@@ -617,7 +629,7 @@ private final class AppearanceFailedRegistration: AutomaticDaemonService {
     func health() async -> DaemonServiceHealth { .unreachable }
     func validateLocation() throws {}
     func unregisterForRecovery() async throws { registrationStatus = .missing }
-    func registerForRecovery() throws { throw NSError(domain: "SMAppServiceErrorDomain", code: 1) }
+    func registerForRecovery() throws { throw NSError(domain: "SMAppServiceErrorDomain", code: 99) }
     func openApprovalSettings() {}
 }
 #endif

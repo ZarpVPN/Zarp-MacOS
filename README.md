@@ -46,8 +46,8 @@ Join our [Zarp Community](https://github.com/orgs/ZarpVPN/discussions)!
 - **Your language.** English, Русский, Español, Português, 中文, हिन्दी, Français, Deutsch and فارسی. Zarp follows the macOS language (English if it is not on the list), and the globe button switches it on the fly. Persian uses RTL with LTR technical inputs and tables.
 - **Protected account setup.** If the account API cannot be reached, Zarp can try portable TLS zapret strategies for registration, MASQUE enrollment and WARP+ confirmation. Partial enrollment resumes with the same device. Lost creation responses pause automatic registration to avoid duplicate accounts. This does not start a tunnel or change routes, DNS or system proxies.
 
-Current source builds also include WARP+ account management, manual servers and
-HTTPS subscriptions, source selection, and compatible server + zapret pairs.
+Current source builds also include WARP+ account management, one custom connection,
+and compatible server + zapret pairs.
 VLESS, Trojan, Hysteria2 and XHTTP use bundled, pinned engines through the outer
 strategy relay. These additions passed private HTTPS/UDP checks and build checks;
 actual product TUN and signed-installation acceptance remain unverified. See the
@@ -75,12 +75,11 @@ Repeated short connection losses trigger a bounded search for other protected
 strategies, including a different transport. Results from another access network
 are rechecked when switching between Wi-Fi and a phone hotspot.
 
-**Settings > Servers and subscriptions** imports VLESS, Trojan and Hysteria2 links,
-saves HTTPS subscriptions, downloads their server lists on **Refresh**, and keeps
-the last successful list if an update fails. You can cancel a download, delete a
-subscription and save a server selection for each source. Credentials and URLs
-are stored in private files. Select a source and server in the main window to
-find and confirm compatible server + zapret pairs. Product TUN and signed-release
+In **Settings > Server and endpoints**, enter one VLESS, Trojan or Hysteria2 link
+or one HTTPS subscription URL. For a subscription, select a server or leave it on
+**Automatic**. **Refresh** keeps the last successful list if an update fails.
+Switching to WARP keeps the custom connection and its selected server available.
+Credentials and URLs are stored in private files. Product TUN and signed-release
 backend acceptance remain unverified.
 
 Closing the window asks whether to hide Zarp in the menu bar or quit. Select **Remember my choice** to make that action the default; Settings > **On close** changes it later. Quitting disconnects WARP unless you turn off *Disconnect WARP on exit*.
@@ -147,6 +146,7 @@ shasum -a 256 ~/Downloads/Zarp-*.dmg      # compare with the release notes
 
 Zarp has no telemetry and sends nothing to its author. It makes only these network requests:
 
+- the GitHub Releases API at startup to check for a newer macOS version;
 - the one-time anonymous **WARP registration** with Cloudflare, after you accept Cloudflare's terms (no personal information is sent);
 - the **WARP tunnel** itself, to Cloudflare's WARP addresses;
 - `https://1.1.1.1/cdn-cgi/trace`, through the tunnel, while testing and connecting, to check that traffic goes through WARP and to measure latency.

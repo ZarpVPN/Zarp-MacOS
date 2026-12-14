@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture actual SwiftUI windows using inert providers and private storage.
 
-Requires an existing unsigned or signed Release build in build/ParityDerivedData.
+Requires an existing unsigned or signed Release build in build/ParityDerivedData or build/DerivedData.
 The production entry point is excluded. No production GUI, daemon, subscription
 transport, autostart service or network provider is started.
 """
@@ -17,6 +17,8 @@ import tempfile
 def main():
     root = pathlib.Path(__file__).resolve().parents[1]
     products = root / "build/ParityDerivedData/Build/Products/Release"
+    if not products.is_dir():
+        products = root / "build/DerivedData/Build/Products/Release"
     output = root / "build/appearance-preview"
     output.mkdir(parents=True, exist_ok=True)
     objects = [products / f"{name}.o" for name in ("ZarpCore", "ZarpdIPC", "ZarpSubscriptions")]

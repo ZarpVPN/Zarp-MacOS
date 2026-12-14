@@ -1,5 +1,23 @@
 # macOS parity implementation progress
 
+## Pre-release audit (2026-12-14)
+
+- Issue [15](https://github.com/ZarpVPN/Zarp-MacOS/issues/15) reports a missing background record on 15.7.9. The available log does not identify which operation failed or why. Error 1 alone cannot establish approval state. The coordinator waits for publication, requests approval only on requiresApproval, retries registration once for a missing record, and preserves the native diagnostic on persistent failure.
+- Before replacement, Release validates the bundle and daemon signatures, identifiers and signing teams off the main actor. The manifest checks cover association, executable, arguments and startup policy. A local build inherited mode 0700 on the launch plist. The build now sets 0644. The installed 1.0.0 copy already had 0644, so this finding does not establish the reported cause.
+- Old subscription caches and manual pins remain selectable. A missing selected source stays unavailable until an explicit choice. Server and WARP settings no longer overwrite each other. Unreadable settings are protected and successive corrupt backups have unique names. Release tests cover version ordering, bounded metadata and draft filtering.
+- Local macOS 15.8.3 checks passed. Signed Apple Development arm64 Release, strict signing verification, manifest and embedded version checks, 364 Swift tests, Go vet and race tests in 14 packages, notices and isolated SwiftUI preview with fake providers. GitHub latest metadata returned stable v1.0.0. No new transport or outer-strategy evidence.
+- Pending on a clean 15.7.9 test Mac with auto-connect off and no running Zarp service. Install the candidate in /Applications, run `python3 scripts/check-daemon-release.py --observe`, then open Zarp and approve if requested. This observes the launchd PID and matching IPC ping for up to 60 seconds. No production service registration, approval, tunnel, real subscription, or DMG acceptance was exercised during this audit.
+
+## GitHub release check (2026-12-14)
+
+- The release build checks the public macOS GitHub release in the background at launch. A newer stable version adds a download link to the main window.
+
+## Single custom connection (2026-12-04)
+
+- The connection editor stores one manual link or one HTTPS subscription alongside WARP. Subscription server selection, cache refresh, and connection mode are available in the same editor.
+- Legacy storage remains available for migration. The selected subscription or manual server is retained when it can be identified, and activating WARP preserves that custom connection.
+- The change affects saved settings and the connection editor. Existing transport evidence and pending system integration checks remain documented below.
+
 Working date: 2026-10-27 (Europe/Moscow). Earlier results retain their execution dates.
 
 ## Constraints and baseline
@@ -1832,3 +1850,24 @@ is authorized by a preflight PASS. Resume from the concrete blocker reported by 
 - No Go/Swift/app changes; earlier race/vet/263 Swift tests/unsigned build remain applicable. Next required check remains user-only: `scripts/test-parity-system-adapter.sh --run` from this repository, then paste RESULT including the new engine_diagnostics if startup fails. Same macOS arm64/Go/pinned sing-box/sudo prerequisites, one private utun/reserved host route/private fixtures, unchanged default routes/system DNS, 180-second build and 120-second worker limits excluding authorization. No socket deletion, production diagnostic or user VPN disconnection by the agent is requested. Dependent runtime activation waits for all six real selected/excluded checks and owned cleanup.
 - Final verification: Python/shell syntax, launcher help, documentation links/anchors across 18 Markdown files, prohibited-punctuation checks and `git diff --check` PASS. Independently read the matching loopback report for xnh4nehf; only restricted manifest/report remain after cleanup. No test child or tool session remains running.
 - This is documentation/setup clarification only. Prior source checks remain applicable; local links/anchors, new text punctuation and `git diff --check` pass. No real test or production-path mutation was executed autonomously.
+
+## 2026-12-14 - Sequoia registration and saved connections
+
+Reviewed [issue 15](https://github.com/ZarpVPN/Zarp-MacOS/issues/15) against v1.0.0.
+The coordinator previously tried to unregister a notFound service and reported
+registration error 1 as terminal unless the approval status was already visible.
+[Apple DTS](https://developer.apple.com/forums/thread/802443) documents the
+approval requirement. The underlying reason for the absent system record on
+the reporting Mac remains unknown.
+
+Preparation now validates the executable, unregisters only enabled services,
+refreshes the service handle and checks for delayed approval or readiness.
+An explicit retry remains available. No system database reset is performed.
+Migration keeps manual lists and pins, with a picker for older subscriptions.
+WARP saves preserve server policy. Release metadata reads stop at 1 MiB.
+
+Added fixture tests for registration and migration. On macOS, run
+`cd Packages/ZarpCore && swift test --filter 'AutomaticDaemonCoordinatorTests|ConnectionLibraryTests'`.
+A signed Sequoia 15.7.9 installation still needs verification on a clean test Mac
+with auto-connect disabled. Check notification, approval and daemon readiness
+at startup. No live VPN, real strategy, or signed-build acceptance was tested here.

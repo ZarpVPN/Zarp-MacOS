@@ -36,7 +36,16 @@ final class ZarpdInstaller: AutomaticDaemonService {
         return .outdated
     }
 
-    func validateLocation() throws {
+    func validateLocation() async throws {
+        try validateFiles()
+        #if !DEBUG
+        let bundle = Bundle.main.bundleURL
+        let valid = await Task.detached { DaemonSignature.matches(bundle: bundle) }.value
+        guard valid else { throw DaemonLaunchConfiguration.ValidationError.invalidSignature }
+        #endif
+    }
+
+    private func validateFiles() throws {
         #if DEBUG
         let requireApplications = false
         #else
@@ -45,24 +54,40 @@ final class ZarpdInstaller: AutomaticDaemonService {
         if InstallLocationProblem.detect(bundlePath: Bundle.main.bundleURL.path, requireSystemApplications: requireApplications) != nil {
             throw LocationError.moveToApplications
         }
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/zarpd")
+        guard (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw DaemonLaunchConfiguration.ValidationError.missingExecutable
+        }
         let manifest = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchDaemons/" + Self.plistName)
+        guard let data = try? Data(contentsOf: manifest) else { throw DaemonLaunchConfiguration.ValidationError.invalidManifest }
         do {
-            try DaemonLaunchConfiguration.validate(Data(contentsOf: manifest), bundleURL: Bundle.main.bundleURL)
+            try DaemonLaunchConfiguration.validate(data, bundleURL: Bundle.main.bundleURL)
         } catch DaemonLaunchConfiguration.ValidationError.mismatchedProgram {
             throw LocationError.moveToApplications
         }
     }
 
     func registerForRecovery() throws {
-        try validateLocation()
-        try service.register()
+        try validateFiles()
+        // Discard a stale notFound snapshot before retrying registration.
+        service = SMAppService.daemon(plistName: Self.plistName)
+        if service.status == .requiresApproval || service.status == .enabled { return }
+        do { try service.register() }
+        catch {
+            // Observe the current system record even when register() threw.
+            service = SMAppService.daemon(plistName: Self.plistName)
+            if (error as NSError).code == kSMErrorAlreadyRegistered, service.status == .enabled { return }
+            throw error
+        }
     }
 
     func unregisterForRecovery() async throws {
-        try validateLocation()
+        try validateFiles()
         do { try await service.unregister() }
         catch {
-            guard (error as NSError).code == kSMErrorJobNotFound, service.status == .notRegistered else { throw error }
+            guard (error as NSError).code == kSMErrorJobNotFound,
+                  service.status == .notRegistered || service.status == .notFound else { throw error }
         }
         service = SMAppService.daemon(plistName: Self.plistName)
     }

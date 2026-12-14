@@ -82,7 +82,7 @@ struct AppearanceDriver: View {
         try await Task.sleep(for: .milliseconds(200))
         try require(!prepared, "The failing fixture unexpectedly prepared a connection")
         try require(vm.logLines.count == 20, "The log view model lost the bounded snapshot")
-        try require(vm.logLines.last?.text.contains("SMAppServiceErrorDomain (1)") == true, "Startup failure left the journal empty")
+        try require(vm.logLines.last?.text.contains("SMAppServiceErrorDomain (99)") == true, "Startup failure left the journal empty")
         let failureSize = main.frame.size
 
         isLogExpanded = true
@@ -133,7 +133,7 @@ struct AppearanceDriver: View {
         try require(main.frame.size == originalSize, "Resizing settings changed the main window")
         settings.setContentSize(NSSize(width: 880, height: 800))
 
-        for (id, key) in [("connection", "settings.connection"), ("warp-plus", "warpPlus.title"), ("servers", "sources.title")] {
+        for (id, key) in [("connection", "settings.connection"), ("warp-plus", "warpPlus.title")] {
             openWindow(id: id)
             let child = try await window(title: vm.localization.string(key))
             try require(child.sheetParent == nil, "\(id) opened as a sheet")
@@ -195,7 +195,19 @@ struct AppearanceDriver: View {
         try await Task.sleep(for: .milliseconds(250))
         try require(main.frame.size == serverSize, "Completed preparation left empty main-window space")
 
+        var policy = ServerRoutingPolicy()
+        policy.dnsServer = "9.9.9.9"
+        let serverError = await vm.configureConnection(useServer: true, input: "trojan://fixture@server.example:443?security=tls",
+                                                       source: nil, endpoints: [], policy: policy)
+        try require(serverError == nil && vm.settings.serverRouting == policy, "The editor retained stale server settings")
+        let endpoints = ["162.159.198.1:443"]
+        let warpError = await vm.configureConnection(useServer: false, input: "", source: nil,
+                                                     endpoints: endpoints, policy: ServerRoutingPolicy())
+        try require(warpError == nil && vm.settings.warpEndpoints == endpoints && vm.settings.serverRouting == policy,
+                    "Saving WARP lost the server policy or retained stale endpoints")
+
         let report: [String: Any] = [
+            "settings_round_trip": true,
             "status": "PASS", "settings_separate": true, "settings_single_instance": true,
             "main_size_preserved": true, "minimum_settings_size_checked": true,
             "main_content_sized": true, "log_expands_and_collapses": true,

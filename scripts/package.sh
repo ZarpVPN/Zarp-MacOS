@@ -99,17 +99,7 @@ step "Checking the bundle"
 [[ -d "$APP" ]]                              || fail "no app bundle at $APP"
 [[ -x "$DAEMON" ]]                           || fail "zarpd missing from the bundle"
 [[ -f "$LAUNCHD_PLIST" ]]                    || fail "LaunchDaemon plist missing from the bundle"
-python3 - "$LAUNCHD_PLIST" <<'PY' || fail "invalid daemon launch path"
-import plistlib
-import sys
-from pathlib import Path
-manifest = plistlib.loads(Path(sys.argv[1]).read_bytes())
-program = "/Applications/Zarp.app/Contents/MacOS/zarpd"
-assert manifest.get("Label") == "io.github.zarp.mac.zarpd"
-assert manifest.get("Program") == program
-assert manifest.get("ProgramArguments") == [program]
-assert "BundleProgram" not in manifest
-PY
+python3 "$ROOT/scripts/check-daemon-release.py" --bundle "$APP" || fail "invalid signed daemon bundle"
 [[ -d "$APP/Contents/Resources/Lang" ]]      || fail "Resources/Lang missing from the bundle"
 [[ -f "$APP/Contents/Resources/AppIcon.icns" ]] \
                                              || fail "the app icon is missing from the bundle"
@@ -125,11 +115,8 @@ DAEMON_PLIST=$(plutil -p "$DAEMON" 2>&1 || true)
 for bin in "$APP/Contents/MacOS/Zarp" "$DAEMON"; do
   [[ "$(lipo -archs "$bin")" == "arm64" ]]   || fail "$bin is not arm64-only"
 done
-codesign --verify --deep --strict "$APP"     || fail "codesign verification failed"
 APP_TEAM=$(codesign -dv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-DAEMON_TEAM=$(codesign -dv "$DAEMON" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-[[ -n "$APP_TEAM" && "$APP_TEAM" == "$DAEMON_TEAM" ]] \
-                                             || fail "Team ID mismatch: app '$APP_TEAM' vs zarpd '$DAEMON_TEAM' (SMAppService requires them to match)"
+[[ "$APP_TEAM" == "$TEAM" ]]                 || fail "unexpected signing team"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 # The app compares the daemon's reported version with its own to notice a stale daemon after an
 # update: an unstamped or mismatched build would make it restart the daemon on every launch.

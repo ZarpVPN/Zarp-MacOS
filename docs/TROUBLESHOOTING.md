@@ -53,6 +53,13 @@ work is preserved.
 - If preparation still fails, include the app log in a bug report. Zarp does not
   reset other background items or disable another VPN to make preparation succeed.
 
+On Sequoia, `SMAppServiceErrorDomain (1)` alone cannot establish that an
+approval is pending. Zarp waits for the background item and retries once
+if it is missing. Check the macOS notification for the background item. If the list is still empty, reopen the installed copy and
+retry once with the power button. If the item never appears, include the
+preparation events and the macOS version in the report. Leave the system
+background item database intact.
+
 Starting in 0.4.3, the journal records preparation phases and a bounded native
 error domain/code or `startup_timeout`. It excludes error UserInfo, account data
 and license keys. The release manifest specifies the absolute executable path

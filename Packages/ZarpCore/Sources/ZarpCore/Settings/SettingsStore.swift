@@ -27,6 +27,7 @@ public final class JSONFileSettingsStore: SettingsStore, @unchecked Sendable {
     /// Only the first save failure is reported until one succeeds, so a full disk doesn't turn
     /// every scan result into another log line.
     private var reportedSaveFailure = false
+    private var preserveUnreadableFile = false
 
     public init(url: URL, onProblem: @escaping @Sendable (SettingsStoreProblem) -> Void = { _ in }) {
         self.url = url
@@ -35,9 +36,11 @@ public final class JSONFileSettingsStore: SettingsStore, @unchecked Sendable {
 
     public func load() -> AppSettings {
         lock.lock(); defer { lock.unlock() }
+        preserveUnreadableFile = false
         guard FileManager.default.fileExists(atPath: url.path) else { return AppSettings() }
         let data: Data
         do { data = try Data(contentsOf: url) } catch {
+            preserveUnreadableFile = true
             onProblem(.corrupt(error.localizedDescription))
             return AppSettings()
         }
@@ -48,7 +51,7 @@ public final class JSONFileSettingsStore: SettingsStore, @unchecked Sendable {
         } catch {
             // Writing defaults over this file at the next save would destroy the only copy of
             // whatever the user had: keep it next to the original under a dated name.
-            quarantineCorruptFile()
+            preserveUnreadableFile = !quarantineCorruptFile()
             onProblem(.corrupt(Self.describe(error)))
             return AppSettings()
         }
@@ -60,6 +63,7 @@ public final class JSONFileSettingsStore: SettingsStore, @unchecked Sendable {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
+            guard !preserveUnreadableFile else { throw CocoaError(.fileWriteNoPermission) }
             let data = try encoder.encode(settings)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
@@ -72,12 +76,14 @@ public final class JSONFileSettingsStore: SettingsStore, @unchecked Sendable {
         }
     }
 
-    private func quarantineCorruptFile() {
+    private func quarantineCorruptFile() -> Bool {
         let stamp = Self.stampFormatter.string(from: Date())
         let aside = url.deletingLastPathComponent()
-            .appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".corrupt-\(stamp).json")
-        try? FileManager.default.removeItem(at: aside)
-        try? FileManager.default.moveItem(at: url, to: aside)
+            .appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".corrupt-\(stamp)-\(UUID().uuidString).json")
+        do {
+            try FileManager.default.moveItem(at: url, to: aside)
+            return true
+        } catch { return false }
     }
 
     private static func describe(_ error: Error) -> String {

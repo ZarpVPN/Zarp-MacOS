@@ -25,7 +25,7 @@ public enum DaemonPreparationEvent: Equatable, Sendable {
 public protocol AutomaticDaemonService: DaemonServiceRegistration {
     var registrationStatus: DaemonRegistrationStatus { get }
     func health() async -> DaemonServiceHealth
-    func validateLocation() throws
+    func validateLocation() async throws
     func openApprovalSettings()
 }
 
@@ -99,14 +99,44 @@ public final class AutomaticDaemonCoordinator {
         if service.registrationStatus == .approvalRequired { return approval(userInitiated: userInitiated) }
         guard canReplace() else { return .deferred }
         automaticAttemptUsed = true
-        do { try service.validateLocation() } catch {
+        do { try await service.validateLocation() } catch {
             onEvent(.failed(Self.diagnostic(error)))
             return error is DaemonLaunchConfiguration.ValidationError ? .failed : .moveToApplications
         }
+        guard !Task.isCancelled else { return .failed }
+        if service.registrationStatus == .approvalRequired { return approval(userInitiated: userInitiated) }
+        guard canReplace() else { automaticAttemptUsed = false; return .deferred }
+        var registering = false
         do {
-            let registered = service.registrationStatus != .missing
+            let registered = service.registrationStatus == .enabled
             if registered { onEvent(.replacing) }
-            try await DaemonServiceRecovery.run(service, alreadyRegistered: registered, willRegister: { self.onEvent(.registering) })
+            do {
+                try await DaemonServiceRecovery.run(service, alreadyRegistered: registered, willRegister: {
+                    registering = true
+                    self.onEvent(.registering)
+                })
+            } catch {
+                let native = error as NSError
+                guard registering, native.domain == "SMAppServiceErrorDomain", native.code == 1 else { throw error }
+                // EPERM alone does not establish that a background item exists.
+                for _ in 0..<3 {
+                    try Task.checkCancellation()
+                    if service.registrationStatus == .approvalRequired { return approval(userInitiated: userInitiated) }
+                    try await pause()
+                    try Task.checkCancellation()
+                    let current = await service.health()
+                    try Task.checkCancellation()
+                    if current == .ready || current == .busy { onEvent(.ready); return .ready }
+                }
+                switch service.registrationStatus {
+                case .approvalRequired: return approval(userInitiated: userInitiated)
+                case .enabled: break
+                case .missing, .unavailable:
+                    guard canReplace() else { return .deferred }
+                    onEvent(.registering)
+                    try service.registerForRecovery()
+                }
+            }
             if service.registrationStatus == .approvalRequired { return approval(userInitiated: userInitiated) }
             onEvent(.waiting)
             for _ in 0..<8 {
@@ -119,8 +149,9 @@ public final class AutomaticDaemonCoordinator {
                 try await pause()
             }
         } catch {
+            guard !Task.isCancelled else { return .failed }
             if service.registrationStatus == .approvalRequired { return approval(userInitiated: userInitiated) }
-            return fail(Task.isCancelled ? "cancelled" : Self.diagnostic(error))
+            return fail(Self.diagnostic(error))
         }
         return fail("startup_timeout")
     }

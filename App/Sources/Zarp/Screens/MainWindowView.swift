@@ -18,10 +18,6 @@ struct MainWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if vm.isReady && (vm.sources.count > 1 || !vm.sources.contains(where: { $0.id == vm.sourceID })) {
-                sourcePicker
-            }
-
             PowerButton(look: powerLook, action: vm.connectButtonTapped)
                 .padding(.top, 28)
                 .padding(.bottom, 20)
@@ -58,7 +54,16 @@ struct MainWindowView: View {
                     .padding(.top, 14)
             }
 
-            logToggle.padding(.top, 12)
+            HStack {
+                logToggle
+                if let release = vm.appRelease {
+                    Link(vm.localization.string("update.download", [release.version]), destination: release.page)
+                        .font(Theme.font(11))
+                        .foregroundColor(Theme.accent)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 12)
 
             if isLogExpanded {
                 LogView(lines: vm.logLines)
@@ -124,31 +129,6 @@ struct MainWindowView: View {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private var sourcePicker: some View {
-        HStack {
-            Text(vm.localization.string("sources.source"))
-            DarkMenu(title: vm.sources.first(where: { $0.id == vm.sourceID }).map(sourceName) ?? vm.localization.string("sources.unavailable"), width: 230) {
-                ForEach(vm.sources, id: \.id) { source in
-                    Button(sourceName(source)) { vm.selectSource(source.id) }
-                }
-                Divider()
-                Button(vm.localization.string("sources.title")) { openWindow(id: "servers") }
-            }
-            .disabled(vm.isBusy || vm.state == .connected)
-        }
-        .font(Theme.font(11.5))
-        .padding(.horizontal, 22)
-        .padding(.top, 10)
-    }
-
-    private func sourceName(_ source: ConnectionSource) -> String {
-        switch source.kind {
-        case .warp: return "WARP"
-        case .manual: return vm.localization.string("sources.manual")
-        case .subscription: return source.label.isEmpty ? vm.localization.string("sources.subscription", [String((vm.sources.firstIndex { $0.id == source.id } ?? 0) + 1)]) : source.label
-        }
-    }
-
     private func iconButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
@@ -209,7 +189,6 @@ struct MainWindowView: View {
                 .foregroundColor(Theme.textDim)
         }
         .buttonStyle(.plain)
-        .padding(.leading, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

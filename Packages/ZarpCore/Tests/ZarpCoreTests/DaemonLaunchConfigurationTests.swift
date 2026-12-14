@@ -24,6 +24,14 @@ final class DaemonLaunchConfigurationTests: XCTestCase {
         XCTAssertNoThrow(try DaemonLaunchConfiguration.validate(data(manifest), bundleURL: URL(fileURLWithPath: "/Applications/Zarp.app")))
     }
 
+    func testBrokenAssociationOrStartupPolicyFailsBeforeReplacement() throws {
+        for key in ["AssociatedBundleIdentifiers", "RunAtLoad", "KeepAlive"] {
+            var broken = try manifest()
+            broken.removeValue(forKey: key)
+            XCTAssertThrowsError(try DaemonLaunchConfiguration.validate(data(broken), bundleURL: URL(fileURLWithPath: "/Applications/Zarp.app")))
+        }
+    }
+
     func testRelativeProgramAndLegacyBundleResolutionCannotPassPreflight() throws {
         var manifest = try manifest()
         manifest["Program"] = "Contents/MacOS/zarpd"

@@ -37,7 +37,6 @@ struct SettingsView: View {
         .background(Theme.back)
         .frame(minWidth: 820, minHeight: 690)
         .onAppear { vm.refreshAutostart() }
-        .onDisappear { vm.reloadSources() }
     }
 
     private var optionsSection: some View {

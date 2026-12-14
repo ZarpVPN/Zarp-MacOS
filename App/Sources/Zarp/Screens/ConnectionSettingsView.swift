@@ -8,46 +8,63 @@ struct ConnectionSettingsView: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var useServer = false
     @State private var serverText = ""
-    @State private var sourceID = ""
     @State private var endpointText = ""
     @State private var policy = ServerRoutingPolicy()
     @State private var problem: Msg?
     @State private var saving = false
+    @State private var loaded = false
     @State private var saveTask: Task<Void, Never>?
 
     init(vm: AppViewModel) { self.vm = vm; self.library = vm.serverLibrary }
 
-    private var canEdit: Bool { vm.isReady && !vm.isBusy && !saving && vm.state != .connected }
-    private var servers: [ConnectionSource] { vm.sources.filter { $0.kind != .warp } }
-    private var selected: ConnectionSource? { servers.first { $0.id == sourceID } }
-    private var savedCount: Int { library.snapshot?.library(sourceId: sourceID)?.profiles.count ?? 0 }
+    private var canEdit: Bool { loaded && vm.isReady && !vm.isBusy && !saving && vm.state != .connected }
+    private var savedSource: ConnectionSource? { library.snapshot?.sources.sources.first { $0.kind != .warp } }
+    private var savedProfiles: ServerProfileLibrary? {
+        guard let source = savedSource else { return nil }
+        return library.snapshot?.library(sourceId: source.id)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(vm.localization.string("settings.connection")).font(Theme.font(15, weight: .bold))
-            ToggleSwitchView(title: vm.localization.string("connection.useServer"), isOn: $useServer, isEnabled: canEdit)
+            ToggleSwitchView(title: vm.localization.string("connection.useServer"),
+                             isOn: Binding(get: { useServer }, set: changeMode), isEnabled: canEdit)
 
             if useServer {
                 Text(vm.localization.string("connection.serverHelp"))
                     .font(Theme.font(11.5)).foregroundColor(Theme.textDim)
                     .fixedSize(horizontal: false, vertical: true)
-                if !servers.isEmpty {
-                    HStack {
-                        Text(vm.localization.string("connection.savedSource"))
-                        DarkMenu(title: selected.map(sourceName) ?? vm.localization.string("connection.newServer"), width: 330) {
-                            ForEach(servers, id: \.id) { source in
-                                Button(sourceName(source)) { sourceID = source.id; serverText = source.subscriptionURL ?? "" }
-                            }
-                            Divider()
-                            Button(vm.localization.string("connection.newServer")) { sourceID = ""; serverText = "" }
-                            Button(vm.localization.string("sources.title")) { openWindow(id: "servers") }
-                        }.disabled(!canEdit)
-                        Spacer()
-                    }
-                }
                 editor($serverText).accessibilityLabel(vm.localization.string("connection.serverInput"))
-                if savedCount > 0 {
-                    Text(vm.localization.string("connection.savedServers", [String(savedCount)]))
+                if let snapshot = library.snapshot, snapshot.hasLegacyManual || !snapshot.legacySubscriptions.isEmpty {
+                    DarkMenu(title: vm.localization.string("connection.savedSource"), width: 330) {
+                        if snapshot.hasLegacyManual, let manual = try? ConnectionSource(kind: .manual) {
+                            Button(vm.localization.string("sources.manual")) { restore(manual) }
+                        }
+                        ForEach(snapshot.legacySubscriptions, id: \.id) { item in
+                            Button(item.label.isEmpty ? (URL(string: item.subscriptionURL ?? "")?.host ?? item.id) : item.label) {
+                                restore(item)
+                            }
+                        }
+                    }.disabled(!canEdit)
+                }
+                if let source = savedSource,
+                   (source.kind == .subscription && serverText == source.subscriptionURL) ||
+                   (source.kind == .manual && serverText.isEmpty && ((savedProfiles?.profiles.count ?? 0) > 1 || savedProfiles?.selectedServerId != nil)) {
+                    HStack {
+                        if let profiles = savedProfiles, !profiles.profiles.isEmpty {
+                            DarkMenu(title: serverSelectionTitle(profiles), width: 330) {
+                                Button(vm.localization.string("sources.automatic")) { selectServer(nil, source: source.id) }
+                                ForEach(profiles.profiles, id: \.id) { profile in
+                                    Button(profileName(profile)) { selectServer(profile.id, source: source.id) }
+                                }
+                            }.disabled(!canEdit)
+                        }
+                        if source.kind == .subscription {
+                            actionButton(vm.localization.string("sources.refresh"), enabled: canEdit) { save(closeAfter: false) }
+                        }
+                    }
+                } else if serverText.isEmpty, let profile = savedProfiles?.profiles.first {
+                    Text(profileName(profile))
                         .font(Theme.font(11)).foregroundColor(Theme.textDim)
                 }
                 HStack {
@@ -79,7 +96,7 @@ struct ConnectionSettingsView: View {
                     actionButton(vm.localization.string("warpPlus.title"), enabled: !saving) { openWindow(id: "warp-plus") }
                 }
             }
-            if let problem {
+            if let problem = problem ?? library.problem {
                 Text(problem.text(using: vm.localization)).foregroundColor(Theme.bad)
                     .font(Theme.font(11.5)).fixedSize(horizontal: false, vertical: true)
             }
@@ -95,7 +112,7 @@ struct ConnectionSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Spacer()
-                actionButton(vm.localization.string("btn.save"), primary: true, enabled: canEdit, action: save)
+                actionButton(vm.localization.string("btn.save"), primary: true, enabled: canEdit) { save() }
                 actionButton(vm.localization.string("settings.close")) { dismissWindow(id: "connection") }
             }.padding(.top, 8)
         }
@@ -103,14 +120,13 @@ struct ConnectionSettingsView: View {
         .padding(20).frame(width: 660).background(Theme.back)
         .onAppear {
             useServer = vm.connectionMode == .server
-            sourceID = (useServer ? vm.sourceID : servers.first?.id) ?? ""
-            serverText = selected?.subscriptionURL ?? ""
             endpointText = vm.settings.warpEndpoints.joined(separator: "\n")
             policy = vm.settings.serverRouting
         }
-        .task { await library.load() }
-        .onChange(of: vm.sources.map(\.id)) { _, ids in
-            if !ids.contains(sourceID) { sourceID = servers.first?.id ?? ""; serverText = selected?.subscriptionURL ?? "" }
+        .task {
+            await library.load()
+            serverText = savedSource?.subscriptionURL ?? ""
+            loaded = true
         }
         .onDisappear { saveTask?.cancel() }
     }
@@ -123,25 +139,62 @@ struct ConnectionSettingsView: View {
             .disabled(!canEdit)
     }
 
-    private func save() {
+    private func save(closeAfter: Bool = true) {
         let endpoints: [String]
-        do { endpoints = try WarpEndpoint.parseList(endpointText).map(\.description) }
+        do { endpoints = useServer ? vm.settings.warpEndpoints : try WarpEndpoint.parseList(endpointText).map(\.description) }
         catch { problem = Msg("err.endpointList", String((error as? WarpEndpoint.ListError)?.line ?? 0)); return }
         var currentPolicy = vm.settings.serverRouting
         currentPolicy.version = 1
         currentPolicy.ipv6 = policy.ipv6
         currentPolicy.dnsServer = policy.dnsServer.trimmingCharacters(in: .whitespacesAndNewlines)
         problem = nil; saving = true
-        let activeServer = useServer, text = serverText, existing = sourceID
+        let activeServer = useServer, text = serverText, existing = savedSource?.id
         saveTask = Task { @MainActor in
             defer { saving = false; saveTask = nil }
-            problem = await vm.configureConnection(useServer: activeServer, input: text, source: existing.isEmpty ? nil : existing, endpoints: endpoints, policy: currentPolicy)
-            if problem == nil { dismissWindow(id: "connection") }
+            problem = await vm.configureConnection(useServer: activeServer, input: text, source: existing, endpoints: endpoints, policy: currentPolicy)
+            if problem == nil, closeAfter { dismissWindow(id: "connection") }
         }
     }
 
-    private func sourceName(_ source: ConnectionSource) -> String {
-        if source.kind == .manual { return vm.localization.string("sources.manual") }
-        return source.label.isEmpty ? vm.localization.string("sources.subscription", [String((servers.firstIndex { $0.id == source.id } ?? 0) + 1)]) : source.label
+    private func restore(_ source: ConnectionSource) {
+        saving = true
+        saveTask = Task { @MainActor in
+            defer { saving = false; saveTask = nil }
+            problem = await vm.selectSource(source.id)
+            serverText = source.subscriptionURL ?? ""
+        }
+    }
+
+    private func changeMode(_ enabled: Bool) {
+        useServer = enabled
+        problem = nil
+        let source = enabled ? savedSource : library.snapshot?.sources.sources.first { $0.kind == .warp }
+        guard let source, !enabled || savedProfiles?.profiles.isEmpty == false else { return }
+        saving = true
+        saveTask = Task { @MainActor in
+            defer { saving = false; saveTask = nil }
+            problem = await vm.selectSource(source.id)
+            if problem != nil { useServer = vm.connectionMode == .server }
+        }
+    }
+
+    private func selectServer(_ id: String?, source: String) {
+        saving = true
+        saveTask = Task { @MainActor in
+            defer { saving = false; saveTask = nil }
+            problem = await vm.selectConfiguredServer(id, source: source)
+        }
+    }
+
+    private func profileName(_ profile: ServerProfile) -> String {
+        profile.label.isEmpty ? "\(profile.host):\(profile.port)" : "\(profile.label) (\(profile.host):\(profile.port))"
+    }
+
+    private func serverSelectionTitle(_ profiles: ServerProfileLibrary) -> String {
+        switch profiles.selection {
+        case .automatic: return vm.localization.string("sources.automatic")
+        case .available(let profile): return profileName(profile)
+        case .unavailable: return vm.localization.string("sources.unavailable")
+        }
     }
 }

@@ -4,113 +4,157 @@ import XCTest
 
 final class ConnectionLibraryTests: XCTestCase {
     private var directory: URL!
-    private let first = "trojan://private-secret@first.example:443?security=tls&type=tcp&sni=first.example#First"
-    private let second = "trojan://another-secret@second.example:443?security=tls&type=tcp&sni=second.example#Second"
+    private let first = "trojan://fixture@first.example:443?security=tls#First"
+    private let second = "trojan://fixture@second.example:443?security=tls#Second"
 
     override func setUpWithError() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("zarp-library-\(UUID().uuidString)")
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("zarp-connection-\(UUID().uuidString)")
     }
 
     override func tearDownWithError() throws {
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
     }
 
-    func testOpeningAndImportingNeverFetchOrReplaceWarpSelection() async throws {
+    func testMigrationRetainsAutomaticManualListAcrossModeSwitch() async throws {
+        let warp = try ConnectionSource(kind: .warp)
+        let manual = try ConnectionSource(kind: .manual)
+        let old = ConnectionSourceStore(url: directory.appendingPathComponent("connection-sources.json"))
+        try old.save(ConnectionSourceLibrary(sources: [warp, manual], selectedSourceId: manual.id))
+        let profiles = try [first, second].map { try ServerLinkImporter.parse($0) }
+        let store = ServerProfileStore(url: directory.appendingPathComponent("server-profiles.json"))
+        try store.save(ServerProfileLibrary(profiles: profiles))
+        let library = ConnectionLibrary(directory: directory, transport: LibraryTransport(body: first))
+        try await library.selectSource(id: warp.id)
+        try await library.selectSource(id: manual.id)
+        let migrated = try await library.snapshot()
+        XCTAssertEqual(migrated.manual.profiles, profiles)
+        XCTAssertEqual(migrated.manual.selection, .automatic)
+        try await library.selectServer(id: profiles[1].id, sourceId: manual.id)
+        let selected = try await library.snapshot()
+        XCTAssertEqual(selected.manual.selection, .available(profiles[1]))
+    }
+
+    func testMissingLegacySelectionRequiresExplicitChoice() async throws {
+        let missing = try ConnectionSource(kind: .subscription, subscriptionURL: "https://missing.example/list")
+        let warp = try ConnectionSource(kind: .warp)
+        let old = ConnectionSourceStore(url: directory.appendingPathComponent("connection-sources.json"))
+        try old.save(ConnectionSourceLibrary(sources: [warp], selectedSourceId: missing.id))
+        let library = ConnectionLibrary(directory: directory, transport: LibraryTransport(body: first))
+        let before = try await library.snapshot()
+        XCTAssertEqual(before.sources.selection, .unavailable(missing.id))
+        try await library.selectSource(id: warp.id)
+        let after = try await library.snapshot()
+        XCTAssertEqual(after.sources.selection, .available(warp))
+    }
+
+    func testLegacyPickerRoundTripsManualPinsAndBothCachedSubscriptionsOffline() async throws {
+        let warp = try ConnectionSource(kind: .warp), manual = try ConnectionSource(kind: .manual)
+        let a = try ConnectionSource(kind: .subscription, label: "A", subscriptionURL: "https://a.example/list")
+        let b = try ConnectionSource(kind: .subscription, label: "B", subscriptionURL: "https://b.example/list")
+        let old = ConnectionSourceStore(url: directory.appendingPathComponent("connection-sources.json"))
+        try old.save(ConnectionSourceLibrary(sources: [warp, manual, a, b], selectedSourceId: a.id))
+        let profiles = try [first, second].map { try ServerLinkImporter.parse($0) }
+        let store = ServerProfileStore(url: directory.appendingPathComponent("server-profiles.json"))
+        try store.save(ServerProfileLibrary(profiles: profiles, selectedServerId: profiles[1].id))
         let transport = LibraryTransport(body: first)
         let library = ConnectionLibrary(directory: directory, transport: transport)
-        let initial = try await library.snapshot()
+        for source in [a, b] {
+            _ = try await library.configureServer(input: source.subscriptionURL!, existingSourceID: nil, activate: true)
+        }
+        await transport.fail()
+        try await library.selectSource(id: manual.id)
+        let restored = try await library.snapshot()
+        XCTAssertEqual(restored.manual.selection, .available(profiles[1]))
+        XCTAssertEqual(restored.legacySubscriptions, [a, b])
+        try await library.selectServer(id: profiles[0].id, sourceId: manual.id)
+        try await library.selectSource(id: a.id)
+        let reopened = ConnectionLibrary(directory: directory, transport: transport)
+        let current = try await reopened.snapshot()
+        XCTAssertEqual(current.sources.selection, .available(a))
+        XCTAssertEqual(current.legacySubscriptions, [b])
+        XCTAssertTrue(current.hasLegacyManual)
+        try await reopened.selectSource(id: b.id)
+        try await reopened.selectSource(id: manual.id)
+        let result = try await reopened.snapshot()
+        XCTAssertEqual(result.manual.selection, .available(profiles[0]))
+    }
+
+    func testFreshInstallationAndSingleManualReplacement() async throws {
+        let transport = LibraryTransport(body: first)
+        let connection = ConnectionLibrary(directory: directory, transport: transport)
+        let initial = try await connection.snapshot()
         XCTAssertEqual(initial.sources.sources.map(\.kind), [.warp])
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
-        let result = try await library.importLinks(first + "\n" + first + "\nss://unsupported")
-        XCTAssertEqual(result.profiles.count, 1)
-        XCTAssertEqual(result.unsupported, 1)
-        let imported = try await library.snapshot()
-        XCTAssertEqual(imported.manual.profiles.count, 1)
-        XCTAssertEqual(imported.sources.selectedSourceId, initial.sources.selectedSourceId)
+
+        let source = try await connection.configureServer(input: first, existingSourceID: nil, activate: true)
+        do {
+            _ = try await connection.configureServer(input: first + "\n" + second, existingSourceID: source.id)
+            XCTFail("Accepted multiple manual servers")
+        } catch { XCTAssertEqual(error as? ConnectionLibraryError, .source) }
+        let unchanged = try await connection.snapshot()
+        XCTAssertEqual(unchanged.manual.profiles.map(\.host), ["first.example"])
+
+        _ = try await connection.configureServer(input: second, existingSourceID: source.id)
+        let updated = try await connection.snapshot()
+        XCTAssertEqual(updated.sources.sources.map(\.kind), [.warp, .manual])
+        XCTAssertEqual(updated.sources.selectedSourceId, source.id)
+        XCTAssertEqual(updated.manual.profiles.map(\.host), ["second.example"])
         let calls = await transport.calls
         XCTAssertEqual(calls, 0)
-        await library.close()
     }
 
-    func testManualSelectionAndMissingServerSurviveRestartWithoutSubstitution() async throws {
-        let transport = LibraryTransport(body: first)
-        let library = ConnectionLibrary(directory: directory, transport: transport)
-        _ = try await library.importLinks(first + "\n" + second)
-        let sourceId = try ConnectionSource(kind: .manual).id
-        let state = try await library.snapshot()
-        let selected = state.manual.profiles[0].id
-        try await library.selectServer(id: selected, sourceId: sourceId)
-        try await library.removeManualServer(id: selected)
-        await library.close()
-        let reopened = ConnectionLibrary(directory: directory, transport: transport)
-        let saved = try await reopened.snapshot()
-        XCTAssertEqual(saved.manual.selection, .unavailable(selected))
-        XCTAssertEqual(saved.manual.profiles.count, 1)
-        try await reopened.selectServer(id: nil, sourceId: sourceId)
-        let automatic = try await reopened.snapshot()
-        XCTAssertEqual(automatic.manual.selection, .automatic)
-        await reopened.close()
-    }
-
-    func testRefreshFailureKeepsCachedSelectionAndUrlIdentity() async throws {
+    func testSubscriptionSelectionSurvivesWarpToggleAndRestart() async throws {
         let transport = LibraryTransport(body: first + "\n" + second)
-        let library = ConnectionLibrary(directory: directory, transport: transport)
-        let source = try await library.saveSubscription(label: "My source", url: "https://subscription.example/list?token=private")
-        let beforeRefreshCalls = await transport.calls
-        XCTAssertEqual(beforeRefreshCalls, 0)
-        let downloaded = try await library.refresh(sourceId: source.id)
-        let selected = downloaded.snapshot.library.profiles[0].id
-        try await library.selectServer(id: selected, sourceId: source.id)
-        let renamed = try await library.saveSubscription(label: "Renamed", url: source.subscriptionURL!)
-        XCTAssertEqual(renamed.id, source.id)
-        let prior = try await library.snapshot()
+        let connection = ConnectionLibrary(directory: directory, transport: transport)
+        let source = try await connection.configureServer(input: "https://subscription.example/list", existingSourceID: nil, activate: true)
+        let initial = try await connection.snapshot()
+        let selected = try XCTUnwrap(initial.library(sourceId: source.id)?.profiles.last?.id)
+        try await connection.selectServer(id: selected, sourceId: source.id)
+        let warp = try ConnectionSource(kind: .warp)
+        try await connection.selectSource(id: warp.id)
+
+        let reopened = ConnectionLibrary(directory: directory, transport: transport)
+        let off = try await reopened.snapshot()
+        XCTAssertEqual(off.sources.selectedSourceId, warp.id)
+        XCTAssertEqual(off.library(sourceId: source.id)?.selectedServerId, selected)
+        try await reopened.selectSource(id: source.id)
+        let restored = try await reopened.snapshot()
+        XCTAssertEqual(restored.sources.selectedSourceId, source.id)
+        XCTAssertEqual(restored.library(sourceId: source.id)?.selectedServerId, selected)
+        let calls = await transport.calls
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testFailedDownloadLeavesPreviousConnectionAndCacheIntact() async throws {
+        let transport = LibraryTransport(body: first)
+        let connection = ConnectionLibrary(directory: directory, transport: transport)
+        let source = try await connection.configureServer(input: "https://old.example/list", existingSourceID: nil, activate: true)
+        let before = try await connection.snapshot()
         await transport.fail()
-        do { _ = try await library.refresh(sourceId: source.id); XCTFail("failed fetch was accepted") }
-        catch { XCTAssertEqual(error as? SubscriptionError, .network) }
-        let after = try await library.snapshot()
-        XCTAssertEqual(after.subscriptions[source.id], prior.subscriptions[source.id])
-        XCTAssertEqual(after.subscriptions[source.id]?.library.selectedServerId, selected)
-        let newUrl = try await library.saveSubscription(label: "Other", url: "https://subscription.example/list?token=changed")
-        XCTAssertNotEqual(newUrl.id, source.id)
-        let beforeDelete = try await library.snapshot()
-        XCTAssertNil(beforeDelete.subscriptions[newUrl.id])
-        try await library.deleteSubscription(sourceId: source.id)
-        let afterDelete = try await library.snapshot()
-        XCTAssertNil(afterDelete.subscriptions[source.id])
-        XCTAssertFalse(afterDelete.sources.sources.contains(where: { $0.id == source.id }))
-        XCTAssertTrue(afterDelete.sources.sources.contains(where: { $0.id == newUrl.id }))
-        await library.close()
+        do {
+            _ = try await connection.configureServer(input: "https://new.example/list", existingSourceID: source.id, activate: true)
+            XCTFail("Accepted a failed download")
+        } catch { XCTAssertEqual(error as? SubscriptionError, .network) }
+        let after = try await connection.snapshot()
+        XCTAssertEqual(after.sources, before.sources)
+        XCTAssertEqual(after.subscriptions[source.id], before.subscriptions[source.id])
     }
 
-    func testCapacityFailureDoesNotPartiallyImportProfiles() async throws {
-        let transport = LibraryTransport(body: "")
-        let library = ConnectionLibrary(directory: directory, transport: transport)
-        let links = (0..<ServerProfileLibrary.maxProfiles).map { "trojan://secret\($0)@server.example:443#Server\($0)" }.joined(separator: "\n")
-        _ = try await library.importLinks(links)
-        let before = try await library.snapshot()
-        do { _ = try await library.importLinks(first); XCTFail("over-capacity import was accepted") }
-        catch { XCTAssertEqual(error as? ServerProfileLibraryError, .profiles) }
-        let after = try await library.snapshot()
-        XCTAssertEqual(after.manual, before.manual)
-        await library.close()
-    }
-
-    func testDamagedSubscriptionDoesNotBlockOtherSourcesOrDeleteItsEvidenceOnLoad() async throws {
-        let library = ConnectionLibrary(directory: directory, transport: LibraryTransport(body: first))
-        let source = try await library.saveSubscription(label: "Damaged", url: "https://subscription.example/list")
-        _ = try await library.refresh(sourceId: source.id)
-        let cache = directory.appendingPathComponent("subscriptions/" + source.id + ".json")
-        let damaged = Data("{broken private cache".utf8)
-        try damaged.write(to: cache)
-        _ = try await library.importLinks(second)
-        let state = try await library.snapshot()
-        XCTAssertEqual(state.unreadableSourceIds, [source.id])
-        XCTAssertEqual(state.manual.profiles.count, 1)
-        XCTAssertNil(state.subscriptions[source.id])
-        XCTAssertEqual(try Data(contentsOf: cache), damaged)
-        try await library.deleteSubscription(sourceId: source.id)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
-        await library.close()
+    func testMigrationRetainsSelectedLegacySubscriptionAndLeavesLegacyFileIntact() async throws {
+        let warp = try ConnectionSource(kind: .warp)
+        let old = try ConnectionSource(kind: .subscription, subscriptionURL: "https://old.example/list")
+        let current = try ConnectionSource(kind: .subscription, subscriptionURL: "https://current.example/list")
+        let oldURL = directory.appendingPathComponent("connection-sources.json")
+        let legacy = ConnectionSourceStore(url: oldURL)
+        try legacy.save(ConnectionSourceLibrary(sources: [warp, old, current], selectedSourceId: current.id))
+        let transport = LibraryTransport(body: first)
+        let connection = ConnectionLibrary(directory: directory, transport: transport)
+        let migrated = try await connection.snapshot()
+        XCTAssertEqual(migrated.sources.sources, [warp, current])
+        XCTAssertEqual(migrated.legacySubscriptions, [old])
+        XCTAssertEqual(migrated.sources.selectedSourceId, current.id)
+        try await connection.selectSource(id: warp.id)
+        XCTAssertEqual(try legacy.load().sources, [warp, old, current])
     }
 }
 

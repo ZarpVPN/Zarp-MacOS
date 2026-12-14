@@ -48,15 +48,6 @@ struct ZarpWindows: Scene {
         .defaultSize(width: 860, height: 660)
         .windowResizability(.contentMinSize)
 
-        Window(vm.localization.string("sources.title"), id: "servers") {
-            ServersView(model: vm.serverLibrary, localization: vm.localization)
-                .background(WindowTitleUpdater(title: vm.localization.string("sources.title")))
-                .environment(\.layoutDirection, vm.localization.isRightToLeft ? .rightToLeft : .leftToRight)
-                .preferredColorScheme(.dark).tint(Theme.accent)
-                .onDisappear { vm.reloadSources() }
-        }
-        .windowResizability(.contentSize)
-
         Window(vm.localization.string("warpPlus.title"), id: "warp-plus") {
             WarpPlusView(vm: vm)
                 .background(WindowTitleUpdater(title: vm.localization.string("warpPlus.title")))

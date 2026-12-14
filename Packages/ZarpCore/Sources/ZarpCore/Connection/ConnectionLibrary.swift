@@ -7,6 +7,8 @@ public enum ConnectionLibraryError: String, Error, Sendable {
 /// Saved configuration only. This owner cannot open IPC, enroll WARP, or change a tunnel.
 public struct ConnectionLibrarySnapshot: Sendable {
     public let sources: ConnectionSourceLibrary
+    public let legacySubscriptions: [ConnectionSource]
+    public let hasLegacyManual: Bool
     public let manual: ServerProfileLibrary
     public let subscriptions: [String: SubscriptionSnapshot]
     public let unreadableSourceIds: Set<String>
@@ -21,153 +23,167 @@ public struct ConnectionLibrarySnapshot: Sendable {
     }
 }
 
-/// Coordinates the existing private stores and downloader for the unprivileged GUI.
-/// Loading, importing and selecting never download. Refresh is explicit or
-/// requested by the connection lifecycle when a subscription cache is stale.
+/// Stores one custom connection alongside the independent WARP selection.
 public actor ConnectionLibrary {
-    private let sources: ConnectionSourceStore
-    private let manual: ServerProfileStore
+    private struct SavedConnection: Codable {
+        var source: ConnectionSource?
+        var manualProfile: ServerProfile?
+        var useServer = false
+        var migratedManual: ServerProfileLibrary?
+        var unavailableSourceId: String?
+        var hasLegacyManual: Bool?
+        var legacySubscriptions: [ConnectionSource]?
+    }
+
+    private let file: PrivateConnectionFile
+    private let legacySources: ConnectionSourceStore
+    private let legacyManual: ServerProfileStore
     private let cache: SubscriptionCache
     private let repository: SubscriptionRepository
-    private var refreshing = Set<String>()
+    private var saving = false
 
     public init(directory: URL, transport: any SubscriptionHTTPTransport) {
-        sources = ConnectionSourceStore(url: directory.appendingPathComponent("connection-sources.json"))
-        manual = ServerProfileStore(url: directory.appendingPathComponent("server-profiles.json"))
+        file = PrivateConnectionFile(url: directory.appendingPathComponent("connection.json"), maxBytes: ServerProfileLibrary.maxBytes + ConnectionSourceLibrary.maxBytes + ConnectionSource.maxBytes)
+        legacySources = ConnectionSourceStore(url: directory.appendingPathComponent("connection-sources.json"))
+        legacyManual = ServerProfileStore(url: directory.appendingPathComponent("server-profiles.json"))
         cache = SubscriptionCache(directory: directory.appendingPathComponent("subscriptions", isDirectory: true))
         repository = SubscriptionRepository(cache: cache, downloader: SubscriptionDownloader(transport: transport))
     }
 
+    private func load() throws -> SavedConnection {
+        if let data = try file.load() {
+            try StrictContractJSON.validate(data)
+            let state = try JSONDecoder().decode(SavedConnection.self, from: data)
+            guard state.source?.kind != .warp, !state.useServer || state.source != nil else {
+                throw ConnectionLibraryError.source
+            }
+            return state
+        }
+        let previous = try legacySources.load()
+        let servers = previous.sources.filter { $0.kind != .warp }
+        let active = servers.first { $0.id == previous.selectedSourceId }
+        let retained = active ?? (servers.count == 1 ? servers.first : servers.first { $0.kind == .manual })
+        var state = SavedConnection(source: retained, manualProfile: nil, useServer: active != nil)
+        if case .unavailable(let id) = previous.selection { state.unavailableSourceId = id }
+        state.hasLegacyManual = servers.contains { $0.kind == .manual }
+        if retained?.kind == .manual { state.migratedManual = try legacyManual.load() }
+        state.legacySubscriptions = servers.filter { $0.kind == .subscription }
+        return state
+    }
+
+    private func save(_ state: SavedConnection) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try file.save(encoder.encode(state))
+    }
+
     public func snapshot() throws -> ConnectionLibrarySnapshot {
-        let sourceLibrary = try sources.load()
-        let manualLibrary = try manual.load()
+        let state = try load()
+        let warp = try ConnectionSource(kind: .warp)
+        let sources = try ConnectionSourceLibrary(
+            sources: [warp] + (state.source.map { [$0] } ?? []),
+            selectedSourceId: state.unavailableSourceId ?? (state.useServer ? state.source?.id : warp.id)
+        )
+        let manual = try state.migratedManual ?? ServerProfileLibrary(profiles: state.manualProfile.map { [$0] } ?? [])
         var subscriptions: [String: SubscriptionSnapshot] = [:]
         var unreadable = Set<String>()
-        for source in sourceLibrary.sources where source.kind == .subscription {
+        if let source = state.source, source.kind == .subscription {
             do { subscriptions[source.id] = try cache.load(source: source) }
             catch { unreadable.insert(source.id) }
         }
-        return ConnectionLibrarySnapshot(sources: sourceLibrary, manual: manualLibrary, subscriptions: subscriptions,
-                                         unreadableSourceIds: unreadable)
-    }
-
-    /// Validate the complete merged collection before writing profiles. An empty or
-    /// over-capacity import leaves the previous collection intact.
-    @discardableResult
-    public func importLinks(_ text: String) throws -> SubscriptionResult {
-        let result = try SubscriptionParser.parse(Data(text.utf8)).requiringProfiles()
-        var profiles = try manual.load()
-        for profile in result.profiles { try profiles.upsert(profile) }
-        var library = try sources.load()
-        let source = try ConnectionSource(kind: .manual)
-        try library.upsert(source)
-        // If the second write fails, only an empty manual source can be added.
-        // Existing server profiles are never partially replaced by a failed merge.
-        try sources.save(library)
-        try manual.save(profiles)
-        return result
-    }
-
-    /// The exact URL defines identity. Renaming the same URL keeps its cache and
-    /// selection. A new URL creates a new source without rebinding the old one.
-    @discardableResult
-    public func saveSubscription(label: String, url: String) throws -> ConnectionSource {
-        let source = try ConnectionSource(kind: .subscription, label: label, subscriptionURL: url)
-        var library = try sources.load()
-        try library.upsert(source)
-        try sources.save(library)
-        return source
+        return ConnectionLibrarySnapshot(
+            sources: sources,
+            legacySubscriptions: (state.legacySubscriptions ?? []).filter { $0.id != state.source?.id },
+            hasLegacyManual: state.hasLegacyManual == true && state.source?.kind != .manual,
+            manual: manual, subscriptions: subscriptions, unreadableSourceIds: unreadable
+        )
     }
 
     public func selectServer(id: String?, sourceId: String) throws {
+        guard !saving else { throw ConnectionLibraryError.busy }
+        var saved = try load()
+        if saved.source?.kind == .manual, saved.source?.id == sourceId, var manual = saved.migratedManual {
+            guard id == nil || manual.profiles.contains(where: { $0.id == id }) else { throw ConnectionLibraryError.selection }
+            try manual.select(id: id)
+            saved.migratedManual = manual
+            try save(saved)
+            return
+        }
         let state = try snapshot()
-        guard let source = state.sources.sources.first(where: { $0.id == sourceId }), source.kind != .warp,
+        guard let source = state.sources.sources.first(where: { $0.id == sourceId && $0.kind == .subscription }),
               let profiles = state.library(sourceId: sourceId) else { throw ConnectionLibraryError.source }
         guard id == nil || profiles.profiles.contains(where: { $0.id == id }) else { throw ConnectionLibraryError.selection }
-        if source.kind == .manual {
-            var changed = profiles
-            try changed.select(id: id)
-            try manual.save(changed)
-        } else {
-            try cache.select(serverId: id, source: source)
-        }
+        try cache.select(serverId: id, source: source)
     }
 
     public func selectSource(id: String) throws {
-        var library = try sources.load()
-        guard library.sources.contains(where: { $0.id == id }) else { throw ConnectionLibraryError.source }
-        try library.select(id: id)
-        try sources.save(library)
+        guard !saving else { throw ConnectionLibraryError.busy }
+        var state = try load()
+        let warp = try ConnectionSource(kind: .warp)
+        let manual = try ConnectionSource(kind: .manual)
+        if id == manual.id, state.hasLegacyManual == true, state.source?.kind != .manual {
+            let profiles = try state.migratedManual ?? legacyManual.load()
+            guard !profiles.profiles.isEmpty else { throw ConnectionLibraryError.emptyConfiguration }
+            state.source = manual
+            state.migratedManual = profiles
+            state.manualProfile = nil
+        } else if let saved = state.legacySubscriptions?.first(where: { $0.id == id && $0.kind == .subscription }) {
+            guard try cache.load(source: saved)?.library.profiles.isEmpty == false else { throw ConnectionLibraryError.emptyConfiguration }
+            state.source = saved
+            state.manualProfile = nil
+        } else if id != warp.id {
+            guard id == state.source?.id else { throw ConnectionLibraryError.source }
+            let current = try snapshot()
+            guard current.library(sourceId: id)?.profiles.isEmpty == false else { throw ConnectionLibraryError.emptyConfiguration }
+        }
+        state.unavailableSourceId = nil
+        state.useServer = id != warp.id
+        try save(state)
     }
 
-    /// The compact connection editor accepts one subscription URL or an inline link list.
-    /// Saving a URL refreshes it before activation; failed downloads never select empty data.
-    public func configureServer(input: String, existingSourceID: String?) async throws -> ConnectionSource {
+    /// The new connection replaces the previous one only after validation and download.
+    public func configureServer(input: String, existingSourceID: String?, activate: Bool = false) async throws -> ConnectionSource {
+        guard !saving else { throw ConnectionLibraryError.busy }
+        saving = true
+        defer { saving = false }
+
+        var state = try load()
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.lowercased().hasPrefix("https://") {
-            let previous = try snapshot().sources.sources.first { $0.id == existingSourceID && $0.subscriptionURL == text }
-            let source = try saveSubscription(label: previous?.label ?? "", url: text)
-            _ = try await refresh(sourceId: source.id)
-            try Task.checkCancellation()
-            return source
+        let source: ConnectionSource
+        var profile: ServerProfile?
+        if text.isEmpty {
+            let current = try snapshot()
+            guard let existing = state.source, existing.id == existingSourceID,
+                  current.library(sourceId: existing.id)?.profiles.isEmpty == false else {
+                throw ConnectionLibraryError.emptyConfiguration
+            }
+            source = existing
+            profile = state.manualProfile
+        } else if text.contains(where: { $0.isNewline }) {
+            throw ConnectionLibraryError.source
+        } else if text.lowercased().hasPrefix("https://") {
+            let candidate = try ConnectionSource(kind: .subscription, subscriptionURL: text)
+            source = state.legacySubscriptions?.first { $0.id == candidate.id } ?? candidate
+            _ = try await repository.refresh(source: source)
+        } else {
+            profile = try ServerLinkImporter.parse(text)
+            source = try ConnectionSource(kind: .manual)
         }
-        if !text.isEmpty {
-            let parsed = try SubscriptionParser.parse(Data(text.utf8)).requiringProfiles()
-            guard parsed.unsupported == 0, parsed.refused == 0, parsed.excess == 0 else { throw ConnectionLibraryError.source }
-            let profiles = try ServerProfileLibrary(profiles: parsed.profiles)
-            let source = try ConnectionSource(kind: .manual)
-            var saved = try sources.load()
-            try saved.upsert(source)
-            try sources.save(saved)
-            try manual.save(profiles)
-            return source
-        }
-        let current = try snapshot()
-        guard let source = current.sources.sources.first(where: { $0.id == existingSourceID && $0.kind != .warp }),
-              !(current.library(sourceId: source.id)?.profiles.isEmpty ?? true) else {
-            throw ConnectionLibraryError.emptyConfiguration
-        }
+        try Task.checkCancellation()
+        if profile != nil { state.migratedManual = nil }
+        state.source = source
+        state.manualProfile = profile
+        if activate { state.useServer = true; state.unavailableSourceId = nil }
+        try save(state)
         return source
     }
 
     public func refreshIfNeeded(sourceId: String) async throws -> SubscriptionRefreshOutcome? {
-        guard let source = try sources.load().sources.first(where: { $0.id == sourceId }) else {
-            throw ConnectionLibraryError.source
-        }
+        guard let source = try load().source, source.id == sourceId else { throw ConnectionLibraryError.source }
         guard source.kind == .subscription else { return nil }
         let result = try await repository.refreshIfNeeded(source: source)
-        guard try sources.load().sources.contains(where: { $0.id == sourceId }) else { throw SubscriptionError.cancelled }
+        guard try load().source?.id == sourceId else { throw SubscriptionError.cancelled }
         return result
-    }
-
-    public func removeManualServer(id: String) throws {
-        var library = try manual.load()
-        library.remove(id: id)
-        try manual.save(library)
-    }
-
-    public func refresh(sourceId: String) async throws -> SubscriptionCacheUpdate {
-        guard let source = try sources.load().sources.first(where: { $0.id == sourceId && $0.kind == .subscription }) else {
-            throw ConnectionLibraryError.source
-        }
-        guard refreshing.insert(sourceId).inserted else { throw SubscriptionError.busy }
-        defer { refreshing.remove(sourceId) }
-        let update = try await repository.refresh(source: source)
-        // Deleting a source while awaiting HTTP cannot publish it back into the GUI.
-        guard try sources.load().sources.contains(where: { $0.id == sourceId }) else { throw SubscriptionError.cancelled }
-        return update
-    }
-
-    public func deleteSubscription(sourceId: String) async throws {
-        var library = try sources.load()
-        guard let source = library.sources.first(where: { $0.id == sourceId && $0.kind == .subscription }) else {
-            throw ConnectionLibraryError.source
-        }
-        try library.remove(id: sourceId)
-        // Commit metadata before waiting for the cache owner, so future refresh
-        // calls cannot begin for a removed source. The repository cancels its fetch.
-        try sources.save(library)
-        try await repository.delete(source: source)
     }
 
     public func close() async { await repository.close() }

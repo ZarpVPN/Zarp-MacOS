@@ -106,12 +106,12 @@ targets:
             -ldflags="-linkmode external -extldflags '-Wl,-sectcreate,__TEXT,__info_plist,${INFO_PLIST}' -X main.version=${MARKETING_VERSION} -X main.backendGuardianDigest=${GUARDIAN_SHA}" \
             -o "${DEST}/MacOS/zarpd" ./cmd/zarpd
 
-          cp "${SRCROOT}/zarpd/cmd/zarpd/io.github.zarp.mac.zarpd.plist" "${DEST}/Library/LaunchDaemons/"
+          DAEMON_LAUNCH_PLIST="${DEST}/Library/LaunchDaemons/io.github.zarp.mac.zarpd.plist"
+          install -m 0644 "${SRCROOT}/zarpd/cmd/zarpd/io.github.zarp.mac.zarpd.plist" "${DAEMON_LAUNCH_PLIST}"
 
           # Debug registration must target this build, never an installed release.
           if [[ "${CONFIGURATION}" == "Debug" ]]; then
             DAEMON_PROGRAM="${DEST}/MacOS/zarpd"
-            DAEMON_LAUNCH_PLIST="${DEST}/Library/LaunchDaemons/io.github.zarp.mac.zarpd.plist"
             /usr/libexec/PlistBuddy -c "Set :Program ${DAEMON_PROGRAM}" "${DAEMON_LAUNCH_PLIST}"
             /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${DAEMON_PROGRAM}" "${DAEMON_LAUNCH_PLIST}"
           fi
@@ -120,12 +120,23 @@ targets:
           # daemon and the app to share a Team ID (docs/ARCHITECTURE.md §7).
           IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
           codesign --force --sign "${IDENTITY}" --timestamp=none "${DEST}/MacOS/zarpd"
+    postBuildScripts:
+      - name: "Set shared bundle resource permissions"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          RES="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          for folder in Lang Licenses blobs; do
+            chmod 0755 "$RES/$folder"
+            find "$RES/$folder" -type f -exec chmod 0644 {} +
+          done
+          chmod 0755 "$RES/Backends/sing-box-1.13.14/sing-box" "$RES/Backends/xray-26.9.30/xray"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.zarp.mac
         PRODUCT_NAME: Zarp
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "1.9.0"
+        CURRENT_PROJECT_VERSION: "17"
         SWIFT_VERSION: "5.9"
         # Apple Silicon only (docs/ARCHITECTURE.md §1): the embedded zarpd
         # Go binary is arm64-only, so a universal app would ship an x86_64 slice with nothing to

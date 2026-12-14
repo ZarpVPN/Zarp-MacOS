@@ -127,6 +127,17 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
     }
 
+    func testConsecutiveCorruptFilesKeepBothOriginals() throws {
+        let url = dir.appendingPathComponent("zarp.json")
+        let store = JSONFileSettingsStore(url: url)
+        for text in ["broken-one", "broken-two"] {
+            try Data(text.utf8).write(to: url)
+            _ = store.load()
+        }
+        let backups = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(try backups.map { try String(contentsOf: $0, encoding: .utf8) }.sorted(), ["broken-one", "broken-two"])
+    }
+
     func testASaveFailureIsReportedOnceUntilItRecovers() throws {
         // A "directory" that is really a file: createDirectory/write must fail.
         let blocker = dir.appendingPathComponent("blocker")

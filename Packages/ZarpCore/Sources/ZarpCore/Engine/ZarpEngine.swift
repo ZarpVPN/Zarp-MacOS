@@ -229,15 +229,16 @@ public actor ZarpEngine {
         }
     }
 
-    /// Configuration changes never replace a connected or in-flight pair.
-    public func refreshSources() async {
-        guard !busy, activeConnection == nil, state != .connected else { return }
+    public func selectServer(_ id: String?, source: String) async throws {
+        guard !busy, activeConnection == nil, state != .connected, let connectionLibrary else { throw ConnectionLibraryError.busy }
         busy = true
         defer { busy = false; epoch += 1; notify() }
         saveResults()
+        try await connectionLibrary.selectServer(id: id, sourceId: source)
         await readSources()
         reloadStrategies()
         restoreCurrentResults()
+        detail = selected.map { Msg("detail.strategy", $0.name(using: loc)) } ?? Msg("detail.noStrategy")
     }
 
     @discardableResult
@@ -259,21 +260,24 @@ public actor ZarpEngine {
     /// Configuration is committed only after validation/import/refresh succeeds. No tunnel opens.
     public func configureConnection(useServer: Bool, input: String, source: String?, endpoints: [String], policy: ServerRoutingPolicy) async throws {
         guard !busy, activeConnection == nil, state != .connected, let connectionLibrary else { throw ConnectionLibraryError.busy }
-        let parsed = try WarpEndpoint.parseList(endpoints.joined(separator: "\n")).map(\.description)
+        let parsed = useServer ? settings.warpEndpoints : try WarpEndpoint.parseList(endpoints.joined(separator: "\n")).map(\.description)
         if useServer { try policy.validate() }
         busy = true
         stopRequested = false
         notify()
         defer { busy = false; epoch += 1; notify() }
-        let target = useServer ? try await connectionLibrary.configureServer(input: input, existingSourceID: source) : Self.warpSource
         try Task.checkCancellation()
         if cancelled { throw CancellationError() }
         saveResults()
-        try await connectionLibrary.selectSource(id: target.id)
+        if useServer {
+            _ = try await connectionLibrary.configureServer(input: input, existingSourceID: source, activate: true)
+        } else {
+            try await connectionLibrary.selectSource(id: Self.warpSource.id)
+        }
         if parsed != settings.warpEndpoints { settings.results = settings.results.filter { $0.key.contains("|") } }
-        if policy != settings.serverRouting { settings.results = settings.results.filter { !$0.key.contains("|") } }
+        if useServer && policy != settings.serverRouting { settings.results = settings.results.filter { !$0.key.contains("|") } }
         settings.warpEndpoints = parsed
-        settings.serverRouting = policy
+        if useServer { settings.serverRouting = policy }
         settingsStore.save(settings)
         await readSources()
         reloadStrategies()

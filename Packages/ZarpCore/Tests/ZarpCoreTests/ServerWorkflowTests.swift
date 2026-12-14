@@ -44,6 +44,27 @@ final class ServerWorkflowTests: XCTestCase {
         await library.close()
     }
 
+    func testSavingEachModeLeavesTheOtherModesSettingsIntact() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = ConnectionLibrary(directory: directory, transport: WorkflowTransport())
+        let provider = WorkflowProvider()
+        var initial = AppSettings()
+        initial.warpEndpoints = ["invalid-legacy-endpoint"]
+        let store = InMemorySettingsStore(initial)
+        let engine = ZarpEngine(settingsStore: store, strategyStore: InMemoryCustomStrategyStore(), connections: provider,
+                                probe: provider, network: UnimplementedNetworkInspector(), log: LogBus(),
+                                localization: Localization(tables: [:]), connectionLibrary: library, timing: .immediate)
+        await engine.load()
+        var policy = ServerRoutingPolicy()
+        policy.dnsServer = "9.9.9.9"
+        try await engine.configureConnection(useServer: true, input: tcp, source: nil, endpoints: [], policy: policy)
+        XCTAssertEqual(store.load().warpEndpoints, initial.warpEndpoints)
+        try await engine.configureConnection(useServer: false, input: "", source: nil, endpoints: [], policy: ServerRoutingPolicy())
+        XCTAssertEqual(store.load().serverRouting, policy)
+        XCTAssertTrue(store.load().warpEndpoints.isEmpty)
+    }
+
     func testEmptyServerConfigurationCannotSilentlySwitchToWarp() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -77,9 +98,7 @@ final class ServerWorkflowTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = ConnectionLibrary(directory: directory, transport: WorkflowTransport())
-        _ = try await library.importLinks(tcp)
-        let source = try ConnectionSource(kind: .manual)
-        try await library.selectSource(id: source.id)
+        let source = try await library.configureServer(input: tcp, existingSourceID: nil, activate: true)
         let provider = WorkflowProvider(), store = InMemorySettingsStore()
         let engine = ZarpEngine(settingsStore: store, strategyStore: InMemoryCustomStrategyStore(), connections: provider, probe: provider,
                                 network: UnimplementedNetworkInspector(), log: LogBus(), localization: Localization(tables: [:]), connectionLibrary: library, timing: .immediate)
@@ -111,15 +130,17 @@ final class ServerWorkflowTests: XCTestCase {
         await library.close()
     }
 
-    func testDeletingSelectedServerFailsClosedWithoutOpeningWarpOrAnotherServer() async throws {
+    func testDisappearingSubscriptionServerDoesNotOpenWarpOrAnotherServer() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let library = ConnectionLibrary(directory: directory, transport: WorkflowTransport())
-        let imported = try await library.importLinks(tcp + "\n" + udp)
-        let source = try ConnectionSource(kind: .manual), selected = imported.profiles[0].id
-        try await library.selectSource(id: source.id)
+        let transport = ChangingWorkflowTransport(tcp + "\n" + udp)
+        let library = ConnectionLibrary(directory: directory, transport: transport)
+        let url = "https://subscription.example/list"
+        let source = try await library.configureServer(input: url, existingSourceID: nil, activate: true)
+        let selected = try ServerLinkImporter.parse(tcp).id
         try await library.selectServer(id: selected, sourceId: source.id)
-        try await library.removeManualServer(id: selected)
+        await transport.replace(with: udp)
+        _ = try await library.configureServer(input: url, existingSourceID: source.id)
         let provider = WorkflowProvider()
         let engine = ZarpEngine(settingsStore: InMemorySettingsStore(), strategyStore: InMemoryCustomStrategyStore(), connections: provider,
                                 probe: provider, network: UnimplementedNetworkInspector(), log: LogBus(), localization: Localization(tables: [:]), connectionLibrary: library, timing: .immediate)
@@ -138,11 +159,8 @@ final class ServerWorkflowTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = ConnectionLibrary(directory: directory, transport: WorkflowTransport(body: tcp))
-        let a = try await library.saveSubscription(label: "A", url: "https://a.example/subscription")
-        let b = try await library.saveSubscription(label: "B", url: "https://b.example/subscription")
-        _ = try await library.refresh(sourceId: a.id)
-        _ = try await library.refresh(sourceId: b.id)
-        try await library.selectSource(id: a.id)
+        let urlA = "https://a.example/subscription", urlB = "https://b.example/subscription"
+        let a = try await library.configureServer(input: urlA, existingSourceID: nil, activate: true)
         var settings = AppSettings(); settings.stopAfterWorking = 1
         let store = InMemorySettingsStore(settings), provider = WorkflowProvider()
         let engine = ZarpEngine(settingsStore: store, strategyStore: InMemoryCustomStrategyStore(), connections: provider,
@@ -154,15 +172,24 @@ final class ServerWorkflowTests: XCTestCase {
         XCTAssertEqual(scanned.results.count, 1)
         XCTAssertTrue(store.load().results.keys.allSatisfy { $0.hasPrefix(a.id + "|") })
         _ = await engine.disconnect(); await engine.waitUntilIdle()
-        _ = await engine.selectSource(b.id)
+        try await engine.configureConnection(useServer: true, input: urlB, source: a.id, endpoints: [], policy: settings.serverRouting)
         let other = await engine.snapshot()
         XCTAssertTrue(other.results.isEmpty)
         XCTAssertNil(other.selectedStrategyId)
-        _ = await engine.selectSource(a.id)
+        try await engine.configureConnection(useServer: true, input: urlA, source: other.sourceID, endpoints: [], policy: settings.serverRouting)
         let restored = await engine.snapshot()
         XCTAssertEqual(restored.results, scanned.results)
         XCTAssertEqual(restored.selectedStrategyId, scanned.selectedStrategyId)
         await library.close()
+    }
+}
+
+private actor ChangingWorkflowTransport: SubscriptionHTTPTransport {
+    private var body: String
+    init(_ body: String) { self.body = body }
+    func replace(with value: String) { body = value }
+    func get(url: URL, userAgent: String, deadline: ContinuousClock.Instant) async throws -> SubscriptionHTTPResponse {
+        SubscriptionHTTPResponse(status: 200, body: Data(body.utf8))
     }
 }
 
